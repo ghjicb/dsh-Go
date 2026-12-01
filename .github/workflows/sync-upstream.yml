@@ -144,7 +144,9 @@ jobs:
 
           # 3) 名单外的冲突文件一律用上游
           git diff --name-only --diff-filter=U | while read -r f; do
-            if git ls-files -u -- "$f" | grep -q "stage 3"; then
+            # git ls-files -u 输出为 "<mode> <hash> <stage>\t<path>"，stage 是数字列，没有字面 "stage 3"。
+            # 存在 stage 3（theirs/上游版本）才取上游；否则是上游删了该文件，跟着删。
+            if git ls-files -u -- "$f" | awk '{print $3}' | grep -qx 3; then
               git checkout --theirs -- "$f" 2>/dev/null || true
             else
               # modify/delete：上游删了文件，--theirs 没有内容，直接删
