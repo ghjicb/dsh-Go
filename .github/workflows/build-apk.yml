@@ -108,7 +108,12 @@ jobs:
         working-directory: app
         run: |
           flutter pub get
-          dart analyze --no-fatal-warnings lib 2>&1 | tail -40
+          set -o pipefail
+          dart analyze --no-fatal-warnings lib 2>&1 | tee /tmp/dart-analyze.log | tail -40
+          if grep -qE "error - " /tmp/dart-analyze.log; then
+            echo "::error::dart analyze 发现 error，提前失败，避免浪费 15 分钟 Kotlin 编译"
+            exit 1
+          fi
 
       - name: Accept Android licenses
         run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
