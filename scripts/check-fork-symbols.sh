@@ -36,5 +36,24 @@ check app/lib/phone/phone_channel.dart 'prepareSkillReplay'
 # 默认终端预设（不走 run_code 扳手）：PhoneGuest 合并时必须保留
 check $K/PhoneGuest.kt 'selectedDefault: standard'
 check $K/PhoneGuest.kt 'PRESET_DEFAULT_YAML'
+# fork 自研：多源测速择优下载
+check_optional app/lib/update/downloader.dart '_orderBySpeed'
+# ── fork-only 文件必须存在（防止同步时整份丢失）──
+# 从 scripts/fork-protected-files.txt 的 [fork-only] 段读取，逐个断言存在。
+PROTECTED_LIST="scripts/fork-protected-files.txt"
+if [ -f "$PROTECTED_LIST" ]; then
+  in_section=0
+  while IFS= read -r line; do
+    case "$line" in
+      "[fork-only]") in_section=1; continue ;;
+      "["*) in_section=0; continue ;;
+    esac
+    [ "$in_section" = "1" ] || continue
+    case "$line" in ''|\#*) continue ;; esac
+    if [ ! -f "$line" ]; then echo "MISSING FORK-ONLY FILE $line"; fail=1; fi
+  done < "$PROTECTED_LIST"
+else
+  echo "WARN: 找不到 $PROTECTED_LIST，跳过 fork-only 存在性检查"
+fi
 if [ $fail -ne 0 ]; then echo "FORK FEATURES MISSING"; exit 1; fi
 echo "fork features intact"

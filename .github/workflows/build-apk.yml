@@ -268,7 +268,8 @@ jobs:
           gh release create "$TAG" dist/* --repo ghjicb/dsh-Go --title "DSH Go $VERSION" --notes-file /tmp/notes.md
 
       - name: Auto merge autofix branch (no release)
-        if: success() && startsWith(github.ref, 'refs/heads/autofix/')
+        # 自动合并默认关闭：仅当 ENABLE_AUTOFIX=true 且是从 autofix/ 分支构建成功时才合并。
+        if: vars.ENABLE_AUTOFIX == 'true' && success() && startsWith(github.ref, 'refs/heads/autofix/')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -307,7 +308,9 @@ jobs:
 
   autofix:
     needs: apk
-    if: failure() && !cancelled()
+    # 自动修复默认关闭：只在仓库设置里加了变量 ENABLE_AUTOFIX=true 才会跑。
+    # 代码保留不删除（关闭≠删除），需要时把变量设成 true 即可重启。
+    if: vars.ENABLE_AUTOFIX == 'true' && failure() && !cancelled()
     runs-on: ubuntu-22.04
     permissions:
       contents: write
