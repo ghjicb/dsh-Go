@@ -159,7 +159,7 @@ class PhoneController extends Notifier<PhoneState> {
     if (policies == null) {
       final current = state.policies;
       if (current != null) {
-        state = state.copyWith(policies: current.withLocalOcrEnabled(null));
+        state = state.copyWith(policies: current.withLocalOcrEnabled(null).withAutoDismissEnabled(null));
       }
       return;
     }
@@ -388,8 +388,8 @@ class PhoneController extends Notifier<PhoneState> {
     return true;
   }
 
-  // The old setter writes these three fields. Preserve newer read-only settings,
-  // unlocks and OCR state rather than restoring the pre-await object.
+  // The old setter writes these fields. Preserve newer read-only settings,
+  // unlocks, OCR and dismissal state rather than restoring the pre-await object.
   PhonePolicies? _acceptedPolicyWrite(PhonePolicies written) {
     final current = state.policies;
     if (current == null) return null;
@@ -402,6 +402,7 @@ class PhoneController extends Notifier<PhoneState> {
       defaultConfirm: current.defaultConfirm,
       unlocks: current.unlocks,
       localOcrEnabled: current.localOcrEnabled,
+      autoDismissEnabled: current.autoDismissEnabled,
     );
   }
 
@@ -414,6 +415,19 @@ class PhoneController extends Notifier<PhoneState> {
     final current = state.policies;
     if (current != null) {
       state = state.copyWith(policies: current.withLocalOcrEnabled(readback?.localOcrEnabled));
+    }
+    return ok;
+  }
+
+  Future<bool> setAutoDismissEnabled(bool enabled) async {
+    if (state.policies?.autoDismissEnabled == null) return false;
+    final ok = await _channel.setAutoDismissEnabled(enabled);
+    if (!ref.mounted) return ok;
+    final readback = await _channel.getPolicies();
+    if (!ref.mounted) return ok;
+    final current = state.policies;
+    if (current != null) {
+      state = state.copyWith(policies: current.withAutoDismissEnabled(readback?.autoDismissEnabled));
     }
     return ok;
   }
@@ -618,16 +632,4 @@ Future<void> _cancelLocalTurns(Ref ref) async {
   } catch (_) {
     // The engine may be restarting; nothing left to stop then.
   }
-}
-extension PhoneControllerSetAlwaysAllowFix on PhoneController {
-  Future<bool> setAlwaysAllow({required bool enabled, required List<String> packages}) async => false;
-}
-
-extension PhonePoliciesAlwaysAllowFix on PhonePolicies {
-  bool get alwaysAllowEnabled => false;
-  List<String> get alwaysAllowPackages => const [];
-}
-
-extension PhoneTaskStatusOwnerSessionIdFix on PhoneTaskStatus {
-  String? get ownerSessionId => null;
 }
