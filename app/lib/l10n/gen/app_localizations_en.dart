@@ -13106,6 +13106,128 @@ class L10nEn extends L10n {
   }
 
   @override
+  String get marketViewOfficial => 'DSH Go Market';
+
+  @override
+  String get marketViewCommunity => 'Community';
+
+  @override
+  String get marketAllCategories => 'All categories';
+
+  @override
+  String get marketResetFilters => 'Reset filters';
+
+  @override
+  String get marketNoFilteredPlugins => 'No matching plugins';
+
+  @override
+  String get marketSourcePro => 'DSH Market Pro';
+
+  @override
+  String get marketSourceDshfind => 'dshfind';
+
+  @override
+  String get marketSwitchSource => 'Switch source';
+
+  @override
+  String get marketSourceNotePro =>
+      'Third-party community directory maintained by Bruce Van (MIT). Not an official DSH Go service; listing is not a security review.';
+
+  @override
+  String get marketSourceNoteDshfind =>
+      'Third-party community directory from dshfind. Not an official DSH Go service; listing is not a security review.';
+
+  @override
+  String get marketOfficialEmpty => 'No plugins in the official market yet';
+
+  @override
+  String get marketTagsTitle => 'Tags';
+
+  @override
+  String get marketFeaturesTitle => 'DSH Go features';
+
+  @override
+  String get marketFeatureNativeSlots => 'Native slots';
+
+  @override
+  String get marketFeatureNativeCards => 'Native cards';
+
+  @override
+  String get marketFeatureMedia => 'Media generation';
+
+  @override
+  String get marketFeatureSettingsPage => 'Native settings';
+
+  @override
+  String get marketGitBadge => 'Git';
+
+  @override
+  String get marketGitInstallNote => 'This plugin installs from a Git repository and requires access to GitHub.';
+
+  @override
+  String get marketSortLabel => 'Sort';
+
+  @override
+  String get marketSortDefault => 'Default';
+
+  @override
+  String get marketSortTrending => 'Trending';
+
+  @override
+  String get marketSortDownloads => 'Most installed';
+
+  @override
+  String get marketSortLikes => 'Most liked';
+
+  @override
+  String get marketSortNewest => 'Newest';
+
+  @override
+  String get marketStatsDownloads => 'Installs';
+
+  @override
+  String get marketStatsLikes => 'Likes';
+
+  @override
+  String get marketLikeAction => 'Like';
+
+  @override
+  String get marketLikedAction => 'Liked';
+
+  @override
+  String get marketLikeRateLimited => 'Too many requests. Try again shortly.';
+
+  @override
+  String get marketLikeFailed => 'Couldn\'t save. Try again later.';
+
+  @override
+  String get marketReactionsTitle => 'Community impressions';
+
+  @override
+  String get marketReactionsHint => 'Pick up to 2';
+
+  @override
+  String get marketReactionsLimitNotice => 'You can choose up to 2 tags';
+
+  @override
+  String get marketReactionStable => 'Reliable';
+
+  @override
+  String get marketReactionAdapted => 'Well adapted';
+
+  @override
+  String get marketReactionUseful => 'Useful';
+
+  @override
+  String get marketReactionCute => 'Great look';
+
+  @override
+  String get marketReactionPolished => 'Polished';
+
+  @override
+  String get marketReactionFun => 'Fun';
+
+  @override
   String get mediaGenerateTile => 'Create';
 
   @override

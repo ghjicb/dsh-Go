@@ -12423,6 +12423,126 @@ class L10nZh extends L10n {
   }
 
   @override
+  String get marketViewOfficial => 'DSH Go 市场';
+
+  @override
+  String get marketViewCommunity => '社区目录';
+
+  @override
+  String get marketAllCategories => '全部分类';
+
+  @override
+  String get marketResetFilters => '重置筛选';
+
+  @override
+  String get marketNoFilteredPlugins => '没有符合筛选条件的插件';
+
+  @override
+  String get marketSourcePro => 'DSH Market Pro';
+
+  @override
+  String get marketSourceDshfind => 'dshfind';
+
+  @override
+  String get marketSwitchSource => '切换数据源';
+
+  @override
+  String get marketSourceNotePro => '第三方社区目录由 Bruce Van 以 MIT 协议维护，非 DSH Go 官方服务，收录不代表安全审查。';
+
+  @override
+  String get marketSourceNoteDshfind => '第三方社区目录来自 dshfind，非 DSH Go 官方服务，收录不代表安全审查。';
+
+  @override
+  String get marketOfficialEmpty => '官方目录暂时没有插件';
+
+  @override
+  String get marketTagsTitle => '标签';
+
+  @override
+  String get marketFeaturesTitle => '适配能力';
+
+  @override
+  String get marketFeatureNativeSlots => '原生入口';
+
+  @override
+  String get marketFeatureNativeCards => '原生卡片';
+
+  @override
+  String get marketFeatureMedia => '媒体生成';
+
+  @override
+  String get marketFeatureSettingsPage => '原生设置页';
+
+  @override
+  String get marketGitBadge => 'Git';
+
+  @override
+  String get marketGitInstallNote => '此插件来自 Git 仓库，安装时需要连接 GitHub。';
+
+  @override
+  String get marketSortLabel => '排序';
+
+  @override
+  String get marketSortDefault => '默认';
+
+  @override
+  String get marketSortTrending => '热门';
+
+  @override
+  String get marketSortDownloads => '最多安装';
+
+  @override
+  String get marketSortLikes => '最多赞';
+
+  @override
+  String get marketSortNewest => '最新';
+
+  @override
+  String get marketStatsDownloads => '安装';
+
+  @override
+  String get marketStatsLikes => '赞';
+
+  @override
+  String get marketLikeAction => '赞';
+
+  @override
+  String get marketLikedAction => '已赞';
+
+  @override
+  String get marketLikeRateLimited => '操作太频繁，请稍后再试';
+
+  @override
+  String get marketLikeFailed => '未能保存，请稍后再试';
+
+  @override
+  String get marketReactionsTitle => '大家怎么看';
+
+  @override
+  String get marketReactionsHint => '最多选 2 个';
+
+  @override
+  String get marketReactionsLimitNotice => '最多选择 2 个口碑标签';
+
+  @override
+  String get marketReactionStable => '稳定省心';
+
+  @override
+  String get marketReactionAdapted => '适配极佳';
+
+  @override
+  String get marketReactionUseful => '实用高效';
+
+  @override
+  String get marketReactionCute => '颜值在线';
+
+  @override
+  String get marketReactionPolished => '细节精致';
+
+  @override
+  String get marketReactionFun => '好玩有趣';
+
+  @override
   String get mediaGenerateTile => '生成';
 
   @override
