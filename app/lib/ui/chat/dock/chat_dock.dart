@@ -11,6 +11,7 @@ import 'dock_pill.dart';
 import 'root_pill.dart';
 import 'goal_bar.dart';
 import 'goal_sheet.dart';
+import 'timeline_bar.dart';
 import 'todo_bar.dart';
 
 /// 输入条上方的停靠区:待办在上、目标在下(官方的顺序:Todo、Goal),再往下
@@ -32,6 +33,7 @@ class ChatDock extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          TimelineDockSlot(sessionId: sessionId),
           TodoDockSlot(sessionId: sessionId),
           GoalDockSlot(sessionId: sessionId),
         ],

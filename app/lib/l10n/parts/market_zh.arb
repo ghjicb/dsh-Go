@@ -101,6 +101,13 @@
   "marketVerificationUnavailableTitle": "暂时无法核对版本",
   "marketVerificationUnavailableBody": "没能取得 npm 的版本校验信息，尚未开始安装。请检查网络后重试。",
   "marketCombinedCount": "{count} 个插件",
+  "@marketCombinedCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "marketViewOfficial": "DSH Go 市场",
   "marketViewCommunity": "社区目录",
   "marketAllCategories": "全部分类",
@@ -140,12 +147,5 @@
   "marketReactionUseful": "实用高效",
   "marketReactionCute": "颜值在线",
   "marketReactionPolished": "细节精致",
-  "marketReactionFun": "好玩有趣",
-  "@marketCombinedCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  }
+  "marketReactionFun": "好玩有趣"
 }

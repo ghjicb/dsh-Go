@@ -31,7 +31,7 @@ val variantSuffix = when {
     sideBuild -> ".test"
     else -> ""
 }
-// Static shortcuts name their target package literally; side/run release
+// Static shortcuts name their target package literally; side/run
 // resources get a copy naming their own, and run builds also get a distinct
 // warm amber adaptive-icon background (registered further down).
 abstract class VariantResources : DefaultTask() {
@@ -177,6 +177,9 @@ android {
             "org/bouncycastle/pqc/crypto/picnic/lowmcL1.bin.properties",
             "org/bouncycastle/pqc/crypto/picnic/lowmcL3.bin.properties",
             "org/bouncycastle/pqc/crypto/picnic/lowmcL5.bin.properties",
+            "DebugProbesKt.bin",
+            "META-INF/*.version",
+            "kotlin-tooling-metadata.json",
         )
     }
 
@@ -231,6 +234,12 @@ flutter {
     source = "../.."
 }
 
+// bcpkix asks for [1.81,1.82) of these, which takes a version listing from Maven Central on
+// every fresh build and fails the build when that one request does.
+configurations.configureEach {
+    resolutionStrategy.force("org.bouncycastle:bcutil-jdk15to18:1.81", "org.bouncycastle:bcprov-jdk15to18:1.81")
+}
+
 // Local JVM tests need the desktop JNI library, not Android's classes.jar.
 configurations.matching { it.name.endsWith("UnitTestRuntimeClasspath") }.configureEach {
     exclude(group = "com.microsoft.onnxruntime", module = "onnxruntime-android")
@@ -271,8 +280,8 @@ if (variantSuffix.isNotEmpty()) {
         generateRunIconBackground.set(runBuild)
         outputDir.set(layout.buildDirectory.dir(if (runBuild) "generated/run-res" else "generated/side-res"))
     }
-    // Generated resources sit above main's; only release builds may be side/run builds.
-    androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
+    // Generated resources sit above main's for every side/run variant.
+    androidComponents.onVariants(androidComponents.selector().all()) { variant ->
         variant.sources.res?.addGeneratedSourceDirectory(variantResources, VariantResources::outputDir)
     }
 }

@@ -119,6 +119,8 @@ class PhoneTaskSessionsTest {
     @After fun close() { pool.shutdownNow(); worker.shutdown(); backgroundWorkers.toList().forEach { it.shutdown() } }
 
     private fun journalCount(): Int = journalBytes?.let { ((Json.parse(it) as Map<*, *>)["records"] as List<*>).size } ?: 0
+    private fun journalTokens(): List<Any?> = journalBytes?.let { bytes ->
+        ((Json.parse(bytes) as Map<*, *>)["records"] as List<*>).map { (it as Map<*, *>)["token"] } } ?: emptyList()
 
     @Test fun interruptingTheCallerDuringAnAppQueryDoesNotReportAUserStopOrRetryTheQuery() {
         val entered = CountDownLatch(1)
@@ -378,8 +380,27 @@ class PhoneTaskSessionsTest {
         assertTrue(invoke("A").isError)
     }
 
+    @Test fun normalAdmissionsReadRecoveryStateOnlyWhenTryingToClearAnAmbientStop() {
+        var readinessReads = 0
+        beforeRecoveryRead = { readinessReads++ }
+        assertFalse(invoke("A").isError)
+        assertFalse(invoke("A").isError)
+        assertEquals(0, readinessReads)
+
+        sessions.stopAll("screen off", PhoneTasks.StopSource.SCREEN_OFF)
+        locked = true
+        assertTrue(invoke("A", "2").isError)
+        assertEquals(1, readinessReads)
+        locked = false
+        assertFalse(invoke("A", "2").isError)
+        assertEquals(2, readinessReads)
+        assertFalse(invoke("A", "2").isError)
+        assertEquals(2, readinessReads)
+    }
+
     @Test fun aReadySampleFromBeforeScreenOffCannotClearTheNewStopFence() {
         assertFalse(invoke("A").isError)
+        sessions.stopAll("service disconnected")
         val sampled = CountDownLatch(1)
         val release = CountDownLatch(1)
         beforeRecoveryRead = {
@@ -678,16 +699,14 @@ class PhoneTaskSessionsTest {
         } finally { release.countDown() }
     }
 
-    @Test fun interruptedProcessBlocksBeforeBeginUntilTheExactVisibleBatchIsAcknowledged() {
+    @Test fun earlierProcessInterruptionNeverBlocksAndStaysAHintUntilAcknowledged() {
         val old = PhoneTaskJournal({ journalBytes }, { journalBytes = it; true }, "00000000-0000-4000-8000-000000000001")
-        assertTrue(old.mark(old.record((PhoneTasks().begin() as PhoneTasks.Begin.Go).owner)))
-        val original = journalBytes
-        val output = invoke(null, tool = PhoneToolCatalog.SCREEN)
-        assertTrue(output.isError); assertEquals(PhoneTaskJournal.INTERRUPTION_MESSAGE, output.text)
-        assertEquals(0L, legacy.snapshot().id)
-        assertFalse(invoke(null).isError) // Listing apps does not change the exact interruption batch.
-        assertEquals(original, journalBytes)
+        assertTrue(old.mark(old.record((PhoneTasks().begin() as PhoneTasks.Begin.Go).owner), PhoneToolCatalog.ANDROID_SHELL, "sleep"))
+        assertFalse(invoke(null, tool = PhoneToolCatalog.SCREEN).isError) // The App restarted mid-call (#3621).
+        assertEquals(1, journal.status()["count"]); assertEquals(2, journalCount())
+        assertEquals("android_shell", (journal.status()["last"] as Map<*, *>)["tool"])
         assertTrue(journal.acknowledge(journal.status()["batchToken"] as String))
+        assertEquals(0, journal.status()["count"]); assertEquals(1, journalCount()) // The live scope keeps its own record.
         assertFalse(invoke(null, tool = PhoneToolCatalog.SCREEN).isError)
     }
 
@@ -712,12 +731,12 @@ class PhoneTaskSessionsTest {
     }
 
     @Test fun activeThinkingAndPurePauseKeepOneTokenUntilActualEnd() {
-        assertFalse(invoke("A", tool = PhoneToolCatalog.SCREEN).isError); val original = journalBytes
+        assertFalse(invoke("A", tool = PhoneToolCatalog.SCREEN).isError); val original = journalTokens()
         val task = task("A"); val owner = task.tasks.activeOwner()!!
         task.tasks.setPausedIfCurrent(owner, true); sessions.settleInactive(task)
-        assertEquals(original, journalBytes)
+        assertEquals(original, journalTokens())
         task.tasks.setPausedIfCurrent(owner, false)
-        assertFalse(invoke("A", tool = PhoneToolCatalog.SCREEN).isError); assertEquals(original, journalBytes)
+        assertFalse(invoke("A", tool = PhoneToolCatalog.SCREEN).isError); assertEquals(original, journalTokens())
         end("A"); assertEquals(0, journalCount())
     }
 
@@ -951,6 +970,30 @@ class PhoneTaskSessionsTest {
         assertTrue(legacy.isActive)
         assertNotNull(sessions.finish(record, legacy.snapshot()))
         assertFalse(legacy.isActive)
+    }
+
+    @Test fun removingAReservedSessionBeforeBeginLeavesSelfCheckAvailable() {
+        lateinit var closing: PhoneTaskSessions
+        lateinit var task: PhoneTaskSessions.Task
+        var removeAtNextDeadline = false
+        closing = PhoneTaskSessions({
+            if (removeAtNextDeadline && task.running) {
+                removeAtNextDeadline = false
+                assertNull(task.tasks.activeOwner())
+                assertTrue(closing.sessionRemoved(0, "chat"))
+            }
+            time.get()
+        }, ids::incrementAndGet, { tasks, _ -> PhoneCore(env, tasks, ActionLog(), worker) }, legacy, legacyCore)
+        val admission = closing.admit(PhoneCaller("chat", "run", "call", 1))
+        task = checkNotNull(admission.task)
+        val before = ids.get()
+        removeAtNextDeadline = true
+        assertTrue(closing.run(admission, PhoneToolCatalog.APPS, emptyMap()).isError)
+        assertFalse(removeAtNextDeadline)
+        assertNull(task.tasks.activeOwner())
+        assertEquals(before, ids.get())
+        val lease = checkNotNull(closing.tryReserveSelfCheck())
+        assertTrue(closing.releaseSelfCheck(lease))
     }
 
     @Test fun oldInactiveNoticeCannotCancelAnAlreadyReservedSuccessorBeforeBegin() {

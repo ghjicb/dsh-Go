@@ -1294,7 +1294,7 @@ class PrivilegedDisplayCore internal constructor(
             response.putBoolean(Proto.POOR, false); response.putInt(Proto.COUNT, 0); return
         }
         // Local preview never enters ScreenSnapshot / MCP. Publish only after the secure verdict.
-        if (trees.ready()) {
+        if (trees.isIdle()) {
             if (shot != null) shot.raw?.let { preview.captured(it) }
             else preview.observationUnavailable(if (captureResult.isSuccess) null else "captureFailed")
         }
@@ -1475,7 +1475,7 @@ class PrivilegedDisplayCore internal constructor(
         return payload
     }
 
-    private fun emitElements(elements: List<BgNode>, response: Bundle, count: Int = 120, detail: Boolean = false,
+    private fun emitElements(elements: List<BgNode>, response: Bundle, count: Int = BackgroundTree.COMPACT_ELEMENT_LIMIT, detail: Boolean = false,
                              dismissalContext: Boolean = false) {
         val capped = elements.take(count)
         val n = capped.size
@@ -1542,15 +1542,19 @@ class PrivilegedDisplayCore internal constructor(
             if (pendingReader != null || readerAllocationUncertain) throw Fault("releasePending")
             val vd = display ?: throw Fault("displayMissing")
             readerAllocationUncertain = true
-            val next = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-            pendingReader = next
-            readerAllocationUncertain = false // Register before setSurface or closing the previous reader can throw.
-            preview.readerChanged()
-            vd.surface = next.surface
-            reader?.close()
-            reader = next
-            pendingReader = null
-            next
+            try {
+                val next = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+                pendingReader = next
+                readerAllocationUncertain = false
+                vd.surface = next.surface
+                reader?.close()
+                reader = next
+                pendingReader = null
+                preview.readerChanged()
+                next
+            } finally {
+                if (pendingReader != null || readerAllocationUncertain) preview.observationUnavailable("captureFailed")
+            }
         }
         try {
             val deadline = SystemClock.uptimeMillis() + BackgroundFrameReadiness.CAPTURE_TIMEOUT_MS
@@ -1641,7 +1645,7 @@ class PrivilegedDisplayCore internal constructor(
             if (!lock.tryLock()) return previewReply(request, busy = true)
         } else lock.lock()
         val reply = try {
-            if (enabled) requireTreeReady()
+            if (enabled && !trees.isIdle()) throw Fault("treeCleanupPending")
             if (selfCheckOwner || targetSequence != null) throw Fault("identityChanged")
             val requestedOwner = request.getString(Proto.OWNER)
             if (requestedOwner.isNullOrEmpty() || requestedOwner != owner) throw Fault("identityChanged")
@@ -1650,7 +1654,7 @@ class PrivilegedDisplayCore internal constructor(
             else {
                 preview.configure(true)
                 if (isKeyguardLocked()) preview.protect()
-                else preview.begin(SystemClock.uptimeMillis())?.let { ticket ->
+                else if (pendingReader == null && !readerAllocationUncertain) preview.begin(SystemClock.uptimeMillis())?.let { ticket ->
                     val worker = previewWorker.acquire()
                     if (worker == null) {
                         preview.finish(ticket)
@@ -1711,7 +1715,7 @@ class PrivilegedDisplayCore internal constructor(
             // A preview therefore cannot consume an Image from the reader an Agent is awaiting.
             if (!lock.tryLock()) return
             try {
-                if (!preview.current(ticket)) return
+                if (!preview.current(ticket) || pendingReader != null || readerAllocationUncertain) return
                 if (isKeyguardLocked()) { preview.protect(); return }
                 val image = reader?.acquireLatestImage()
                 if (image != null) try {

@@ -100,7 +100,14 @@
   },
   "marketVerificationUnavailableTitle": "Could not verify the version",
   "marketVerificationUnavailableBody": "npm did not return integrity information. Installation has not started. Check your connection and try again.",
-  "marketCombinedCount": "{count} plugins",
+  "marketCombinedCount": "{count, plural, =1{1 plugin} other{{count} plugins}}",
+  "@marketCombinedCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "marketViewOfficial": "DSH Go Market",
   "marketViewCommunity": "Community",
   "marketAllCategories": "All categories",
@@ -140,12 +147,5 @@
   "marketReactionUseful": "Useful",
   "marketReactionCute": "Great look",
   "marketReactionPolished": "Polished",
-  "marketReactionFun": "Fun",
-  "@marketCombinedCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  }
+  "marketReactionFun": "Fun"
 }

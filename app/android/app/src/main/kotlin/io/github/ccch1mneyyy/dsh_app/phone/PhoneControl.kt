@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.database.ContentObserver
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -53,6 +54,7 @@ import java.io.File
 import java.time.ZoneId
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 /**
@@ -73,9 +75,10 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     private val companionRunLock = Any()
     @Volatile private var companionRunEpoch = 0L
     private val companionSessions = CompanionEngineSessions()
-    private val handoffIo = Executors.newCachedThreadPool { r -> Thread(r, "dsh-phone-handoff").apply { isDaemon = true } }
-    private val cleanupIo = Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-cleanup").apply { isDaemon = true } }
-    internal val traceIo = Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-trace").apply { isDaemon = true } }
+    private val handoffIo by lazy { Executors.newCachedThreadPool { r -> Thread(r, "dsh-phone-handoff").apply { isDaemon = true } } }
+    private val checkingDeadPeer = java.util.concurrent.atomic.AtomicBoolean()
+    private val cleanupIo by lazy { Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-cleanup").apply { isDaemon = true } } }
+    internal val traceIo by lazy { Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-trace").apply { isDaemon = true } } }
     private val traceStore = PhoneTraceStore(
         read = { app.getSharedPreferences("phone_trace", Context.MODE_PRIVATE).getString("tasks", null) },
         commit = { value -> app.getSharedPreferences("phone_trace", Context.MODE_PRIVATE)
@@ -90,6 +93,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         read = { app.getSharedPreferences("phone_task_journal", Context.MODE_PRIVATE).getString("records", null) },
         commit = { value -> app.getSharedPreferences("phone_task_journal", Context.MODE_PRIVATE)
             .edit().putString("records", value).commit() },
+        save = { value -> app.getSharedPreferences("phone_task_journal", Context.MODE_PRIVATE)
+            .edit().putString("records", value).apply() },
     )
 
     val tasks = PhoneTasks(clock = SystemClock::elapsedRealtime, idSource = taskIds::incrementAndGet)
@@ -235,7 +240,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     val prompts: PhonePrompts = PhonePrompts(app, tasks, ::isEnabled, ::isLocked, notificationGate, ::reopen, displaySelection, skillTrace::userIntervened) { id, session ->
         sessions.task(id)?.takeIf { it.sessionId == null || it.sessionId == session }?.tasks
     }
-    private val sessions = PhoneTaskSessions(SystemClock::elapsedRealtime, taskIds::incrementAndGet, ::createSessionCore, tasks, core, ::emitStatus,
+    private val sessions: PhoneTaskSessions = PhoneTaskSessions(SystemClock::elapsedRealtime, taskIds::incrementAndGet, ::createSessionCore, tasks, core, ::emitStatus,
         { task ->
             if (task.sessionId != null) onSessionTask(task.tasks, task.tasks.snapshot())
             refreshScreenOff()
@@ -255,8 +260,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         completeSkillScope = skillRuns::complete,
         cancelScope = { record, state ->
             // Registry admission stays sealed until these lock-free side effects finish.
-            background.sealTask(state.id)
-            shell.cancel(state.id)
+            existingBackground()?.sealTask(state.id)
+            if (shellLazy.isInitialized()) shell.cancel(state.id)
             if (state.stopped) record.activeWorker?.interruptCurrent(record.tasks)
             prompts.stopTask(record.tasks)
         })
@@ -396,13 +401,17 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
 
     private fun onSessionTask(task: PhoneTasks, state: PhoneTasks.Snapshot) {
         trace.state(task, state)
-        if (!state.active || state.paused || state.stopped) shell.cancel(state.id)
-        preview.refresh()
+        if (!state.active || state.paused || state.stopped) {
+            if (shellLazy.isInitialized()) shell.cancel(state.id)
+        }
+        if (previewLazy.isInitialized()) preview.refresh()
         prompts.check()
         val record = sessions.all().firstOrNull { it.tasks === task } ?: return
         if (!state.active) sessions.onInactive(record, state)
         updateTaskUi(task, state)
         emitStatus()
+        scheduleSyncTicker()
+        DshService.refreshWakeLock()
     }
 
     @Volatile private var logger: (String) -> Unit = {}
@@ -410,41 +419,82 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     @Volatile private var lastStatus: Map<String, Any?>? = null
     // Only the process-lifetime ticker capture lane reads or increments this value.
     private var statusRevision = 0L
+    // Only accessed on the single-threaded `ticker` executor.
+    private var tickFuture: ScheduledFuture<*>? = null
+    private var stableKeepFuture: ScheduledFuture<*>? = null
     @Volatile private var keptTask = 0L
     private var screenReceiver: BroadcastReceiver? = null
     private val sinks = CopyOnWriteArraySet<(Map<String, Any?>) -> Unit>()
-    val background: BackgroundControl = BackgroundControl.get(app)
-    val shell = io.github.ccch1mneyyy.dsh_app.phone.shell.AndroidShellController(app) {
-        ticker.execute { emitStatus() }
-    }
-    val preview = BackgroundPreview(app, background::previewTarget, { taskId ->
-        val task = sessions.task(taskId)?.tasks?.snapshot()
-        task?.active == true && task.id == taskId && !isLocked()
-    }, ::emitStatus)
-
-    internal val selfCheck = PhoneSelfCheck(sessions, background, SystemClock::elapsedRealtime,
-        unavailable = {
-            when {
-                !isEnabled() -> PhoneSelfCheckReport.Reason.PHONE_DISABLED
-                Build.VERSION.SDK_INT < io.github.ccch1mneyyy.dsh_app.phone.background.BackgroundPolicy.MIN_SDK -> PhoneSelfCheckReport.Reason.UNSUPPORTED
-                isLocked() -> PhoneSelfCheckReport.Reason.LOCKED
-                else -> null
+    private val settingsObservers = CopyOnWriteArraySet<Any>()
+    private val backgroundLazy: Lazy<BackgroundControl> = lazy {
+        BackgroundControl.get(app).also { bg ->
+            // Never enter registry from a BackgroundControl callback's ownership monitor.
+            bg.onStatusChanged = { ticker.execute { sessions.backgroundCapacityChanged() } }
+            bg.onPreviewChanged = { main.post { if (previewLazy.isInitialized()) preview.refresh() } }
+            bg.localOcrAllowed = { target ->
+                isEnabled() && !isLocked() && target.packageName != app.packageName &&
+                    target.packageName !in policies().denyPackages
             }
-        }, prepareReceiver = ::registerScreenOffNow,
-        changed = { refreshScreenOff(); emitStatus() })
+        }
+    }
+    val background: BackgroundControl by backgroundLazy
 
-    private val traceCheckPrefs = app.getSharedPreferences("phone_trace_self_check", Context.MODE_PRIVATE)
-    private val traceCheckStore = PhoneTraceStore(
-        read = { traceCheckPrefs.getString("tasks", null) },
-        commit = { traceCheckPrefs.edit().putString("tasks", it).commit() },
-    )
-    private val traceCheckIo = Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-trace-check").apply { isDaemon = true } }
-    internal val traceSelfCheck = PhoneTraceSelfCheck(sessions, core.worker, SystemClock::elapsedRealtime,
-        execute = { traceCheckIo.execute(it) },
-        persist = { record, written -> traceIo.execute { written(traceCheckStore.append(record)) } },
-        // A new reader forces parsing the serialized value; writer cache cannot prove readback.
-        readSaved = { PhoneTraceStore({ traceCheckPrefs.getString("tasks", null) }, { false }).all() },
-        changed = ::refreshScreenOff)
+    /** Returns the bound [BackgroundControl] only if already instantiated; never creates one lazily. */
+    private fun existingBackground(): BackgroundControl? =
+        if (backgroundLazy.isInitialized() || BackgroundControl.peek() != null) background else null
+
+    /** Restores a kept channel through [background] so lazy callbacks and guards stay wired. */
+    internal fun restoreKeptChannelIfConfigured() {
+        if (backgroundLazy.isInitialized() || BackgroundControl.peek() != null || BackgroundControl.hasKeptMode(app)) {
+            background.restoreKeptChannel()
+        }
+    }
+
+    private val shellLazy: Lazy<io.github.ccch1mneyyy.dsh_app.phone.shell.AndroidShellController> = lazy {
+        io.github.ccch1mneyyy.dsh_app.phone.shell.AndroidShellController(app) {
+            ticker.execute { emitStatus() }
+        }
+    }
+    val shell: io.github.ccch1mneyyy.dsh_app.phone.shell.AndroidShellController by shellLazy
+    private val previewLazy: Lazy<BackgroundPreview> = lazy {
+        BackgroundPreview(app, { taskId -> existingBackground()?.previewTarget(taskId) }, { taskId ->
+            val task = sessions.task(taskId)?.tasks?.snapshot()
+            task?.active == true && task.id == taskId && !isLocked()
+        }, ::emitStatus)
+    }
+    val preview: BackgroundPreview by previewLazy
+
+    private val selfCheckLazy: Lazy<PhoneSelfCheck> = lazy {
+        PhoneSelfCheck(sessions, background, SystemClock::elapsedRealtime,
+            unavailable = {
+                when {
+                    !isEnabled() -> PhoneSelfCheckReport.Reason.PHONE_DISABLED
+                    Build.VERSION.SDK_INT < io.github.ccch1mneyyy.dsh_app.phone.background.BackgroundPolicy.MIN_SDK -> PhoneSelfCheckReport.Reason.UNSUPPORTED
+                    isLocked() -> PhoneSelfCheckReport.Reason.LOCKED
+                    else -> null
+                }
+            }, prepareReceiver = ::registerScreenOffNow,
+            changed = { refreshScreenOff(); emitStatus() })
+    }
+    internal val selfCheck: PhoneSelfCheck by selfCheckLazy
+
+    private val traceCheckPrefs by lazy { app.getSharedPreferences("phone_trace_self_check", Context.MODE_PRIVATE) }
+    private val traceCheckStore by lazy {
+        PhoneTraceStore(
+            read = { traceCheckPrefs.getString("tasks", null) },
+            commit = { traceCheckPrefs.edit().putString("tasks", it).commit() },
+        )
+    }
+    private val traceCheckIo by lazy { Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-trace-check").apply { isDaemon = true } } }
+    private val traceSelfCheckLazy: Lazy<PhoneTraceSelfCheck> = lazy {
+        PhoneTraceSelfCheck(sessions, core.worker, SystemClock::elapsedRealtime,
+            execute = { traceCheckIo.execute(it) },
+            persist = { record, written -> traceIo.execute { written(traceCheckStore.append(record)) } },
+            // A new reader forces parsing the serialized value; writer cache cannot prove readback.
+            readSaved = { PhoneTraceStore({ traceCheckPrefs.getString("tasks", null) }, { false }).all() },
+            changed = ::refreshScreenOff)
+    }
+    internal val traceSelfCheck: PhoneTraceSelfCheck by traceSelfCheckLazy
 
     internal fun startTraceSelfCheck(client: Any, live: () -> Boolean): Map<String, Any?> {
         val driver = PhoneRegistry.mainDriver ?: return PhoneTraceSelfCheck.refused("unavailable")
@@ -453,7 +503,28 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             .also { refreshScreenOff() }
     }
 
-    internal fun stopSelfChecks(client: Any? = null) { selfCheck.stop(client); traceSelfCheck.stop(client) }
+    internal fun stopSelfChecks(client: Any? = null) {
+        if (selfCheckLazy.isInitialized()) selfCheck.stop(client)
+        if (traceSelfCheckLazy.isInitialized()) traceSelfCheck.stop(client)
+    }
+
+    internal fun removePreviewConsumerIfInitialized(owner: Any) {
+        if (previewLazy.isInitialized()) preview.removeConsumer(owner)
+    }
+
+    internal fun cancelUnwantedBackgroundPendingIfInitialized() {
+        existingBackground()?.cancelUnwantedPending()
+    }
+
+    internal fun stopTraceSelfCheckIfInitialized(client: Any) {
+        if (traceSelfCheckLazy.isInitialized()) traceSelfCheck.stop(client)
+    }
+
+    /** Any active phone task or running self-check requiring CPU WakeLock in DshService. */
+    fun hasActiveTask(): Boolean =
+        sessions.all().any { it.tasks.activeOwner() != null } ||
+            (selfCheckLazy.isInitialized() && selfCheck.needsReceiver) ||
+            (traceSelfCheckLazy.isInitialized() && traceSelfCheck.needsReceiver)
 
     init {
         flutterPrefs.registerOnSharedPreferenceChangeListener(operatorPreferenceListener)
@@ -464,19 +535,27 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         // 进阶模式要判「这个包是不是系统应用」：注入了 PackageManager 才会放行普通 App 的私有数据；
         // 不注入时 ShellGuard 一律按系统应用处理（fail-closed，App 私有数据全不放行）。
         ShellGuard.setPackageManager(app.packageManager)
-        // Never enter registry from a BackgroundControl callback's ownership monitor.
-        background.onStatusChanged = { ticker.execute { sessions.backgroundCapacityChanged() } }
-        background.onPreviewChanged = { main.post { preview.refresh() } }
-        background.localOcrAllowed = { target ->
-            isEnabled() && !isLocked() && target.packageName != app.packageName &&
-                target.packageName !in policies().denyPackages
-        }
         (app as? Application)?.let { AppVisibility.register(it) }
+        // Attach callbacks immediately if a job/notification already instantiated BackgroundControl.
+        existingBackground()
         tasks.addListener { onTask(it) }
-        ticker.scheduleWithFixedDelay({ tick() }, 2, 2, TimeUnit.SECONDS)
-        // The app's start: a force stop took the accessibility service out of the settings.
-        cleanupIo.execute { taskJournal.load(); emitStatus() }
-        ticker.execute(::keep)
+        runCatching {
+            val uri = Settings.Secure.getUriFor(Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+            app.contentResolver.registerContentObserver(uri, false, object : ContentObserver(main) {
+                override fun onChange(selfChange: Boolean) {
+                    if (isEnabled()) ticker.execute(::keep)
+                    emitStatus()
+                    scheduleSyncTicker()
+                }
+            })
+        }
+        // Load persisted task-interruption journal and run A11yKeeper on ticker before first status capture.
+        ticker.execute {
+            taskJournal.load()
+            keep()
+            syncTicker()
+            emitStatus()
+        }
     }
 
     // ── Switch and app lists ────────────────────────────────────────────────────────
@@ -495,11 +574,18 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             sessions.stopAll("手机操控已关闭")
             retireSkills()
             stopBridge(stopTransport = false)
+            // Let A11yKeeper reset its backoff counter when control is switched off.
+            ticker.execute {
+                stableKeepFuture?.cancel(false)
+                stableKeepFuture = null
+                keep()
+            }
         } else {
             tasks.clearStop()
             ticker.execute(::keep)
         }
         emitStatus()
+        scheduleSyncTicker()
         return true
     }
 
@@ -644,10 +730,10 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         // The local Flutter channel survives a native launch reset, unlike the
         // old socket. Retire its captured approvals before resetting admission.
         synchronized(companionRunLock) { companionRunEpoch++ }
-        shell.cancelAll()
+        if (shellLazy.isInitialized()) shell.cancelAll()
         skillReplaySelections.retire()
         stopSelfChecks()
-        background.sealTask()
+        existingBackground()?.sealTask()
         if (stopTransport) synchronized(bridge) {
             bridge.stop()
             rootfs?.let { PhoneGuest.clearConfig(it) }
@@ -658,6 +744,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         PhoneRegistry.overlayGate?.clearStatus { /* Stale displayed status only. */ }
         core.worker.retire()
         refreshScreenOff()
+        DshService.refreshWakeLock()
     }
 
     val bridgeListening: Boolean get() = bridge.listening
@@ -772,8 +859,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     }
     /** Local Flutter control. The reply describes the move as soon as it can be checked.
      * The existing handoff card may stay open waiting for the person after this reply. */
-    /** [joinHandoffOnly]: a handoff card's button only joins that open handoff, never starts a new takeover. */
-    fun takeOverBackgroundTask(taskId: Long, joinHandoffOnly: Boolean = false, reply: (Map<String, Any?>) -> Unit) {
+    fun takeOverBackgroundTask(taskId: Long, takeover: HandoffTakeover? = null, reply: (Map<String, Any?>) -> Unit) {
         val record = sessions.task(taskId)
         val owner = record?.tasks?.activeOwner(taskId)
         val replied = java.util.concurrent.atomic.AtomicBoolean()
@@ -799,7 +885,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             }
             return "已把 ${label(pkg) ?: pkg} 搬到主屏。操作完点「继续」，将先重新读取主屏。" // l10n:keep agent handoff result
         }
-        if (record.core.duringHandoff(owner) {
+        if (record.core.duringHandoff(owner, takeover) {
             if (!sessions.joinTakeover(record, owner)) {
                 answer("notMoved", reason = "taskUnavailable")
                 false
@@ -808,7 +894,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
                 true
             }
         }) return
-        if (joinHandoffOnly) {
+        if (takeover != null) {
             answer("notMoved", reason = "handoffEnded")
             return
         }
@@ -872,13 +958,17 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
 
     private fun onTask(s: PhoneTasks.Snapshot) {
         trace.state(tasks, s)
-        if (!s.active || s.paused || s.stopped) shell.cancel(s.id)
-        preview.refresh() // Clear local pixels before endTask can enter blocking release IPC.
+        if (!s.active || s.paused || s.stopped) {
+            if (shellLazy.isInitialized()) shell.cancel(s.id)
+        }
+        if (previewLazy.isInitialized()) preview.refresh() // Clear local pixels before endTask can enter blocking release IPC.
         prompts.check()
         val record = sessions.all().firstOrNull { it.tasks === tasks }
         if (!s.active && record != null) sessions.onInactive(record, s)
         updateTaskUi(tasks, s)
         emitStatus()
+        scheduleSyncTicker()
+        DshService.refreshWakeLock()
     }
 
     private fun selectExecution(task: PhoneTasks, owner: PhoneTasks.Owner): (((() -> Unit) -> Boolean)?) {
@@ -921,19 +1011,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
 
     data class LiveTask(val id: Long, val line: String?, val app: String?, val paused: Boolean)
 
-    /** The live task whose app the handoff card may offer to move to the main screen. */
-    fun takeOverCandidate(): Long? {
-        val id = liveTask()?.id ?: return null
-        val owner = sessions.task(id)?.tasks?.activeOwner(id) ?: return null
-        return takeOverCandidate(owner)
-    }
-
-    /** Tasks whose latest handoff was opened on the background screen (set by [beforeHandoff]). */
-    private val backgroundHandoffs: MutableSet<Long> = java.util.concurrent.ConcurrentHashMap.newKeySet()
-
-    /** [owner]'s task id while its handoff is on the background screen it still holds. */
-    fun takeOverCandidate(owner: PhoneTasks.Owner): Long? =
-        owner.taskId.takeIf { it in backgroundHandoffs && background.ownsTask(owner) }
+    fun takeOverCandidate(takeover: HandoffTakeover?): HandoffTakeover? =
+        takeover?.takeIf { background.ownsTask(it.owner) }
 
     fun foregroundLine(): String? = liveTask()?.let { foregroundLine(it) }
 
@@ -945,11 +1024,14 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         if (Looper.myLooper() != main.looper) { main.post { refreshScreenOff() }; return }
         // Her runs stop with the screen too, switch or not.
         if ((bridge.listening && (isEnabled() || !companionSessions.isEmpty())) || sessions.backgroundHeldSlots() > 0 ||
-            selfCheck.needsReceiver || traceSelfCheck.needsReceiver) registerScreenOffNow()
+            (selfCheckLazy.isInitialized() && selfCheck.needsReceiver) ||
+            (traceSelfCheckLazy.isInitialized() && traceSelfCheck.needsReceiver)) registerScreenOffNow()
         else {
             screenReceiver?.let { runCatching { app.unregisterReceiver(it) } }
             screenReceiver = null
         }
+        scheduleSyncTicker()
+        DshService.refreshWakeLock()
     }
 
     /** The local start method runs on main and requires registration before taking a lease. */
@@ -959,11 +1041,16 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             override fun onReceive(context: Context, intent: Intent) {
                 if (intent.action != Intent.ACTION_SCREEN_OFF) return
                 stopSelfChecks()
-                preview.refresh()
-                background.requestInterrupt {
+                if (previewLazy.isInitialized()) preview.refresh()
+                val bg = existingBackground()
+                if (bg != null) {
+                    bg.requestInterrupt {
+                        sessions.stopAll("熄屏", PhoneTasks.StopSource.SCREEN_OFF) // l10n:keep agent stop reason
+                    }
+                    cleanupIo.execute { bg.finishInterrupt() }
+                } else {
                     sessions.stopAll("熄屏", PhoneTasks.StopSource.SCREEN_OFF) // l10n:keep agent stop reason
                 }
-                cleanupIo.execute { background.finishInterrupt() }
             }
         }
         return try {
@@ -1103,7 +1190,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             val draft = event["draft"] as? Map<*, *> ?: return@post
             val from = draft["from"] as? Map<*, *> ?: return@post
             if (!AppVisibility.visible) notificationGate.notifyDraft(from["taskId"] as Long, from["sessionId"] as String,
-                draft["display"] as String)
+                draft["display"] as String, draft["id"] as String)
         }
     }
 
@@ -1123,6 +1210,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
 
     /** Called only on ticker: complete sampling and revision assignment cannot interleave. */
     private fun captureStatus(): Map<String, Any?> {
+        val bgSnapshot = runCatching { background.statusSnapshot() }.getOrNull()
         val value = linkedMapOf<String, Any?>(
             "enabled" to isEnabled(),
             "bridgeListening" to bridge.listening,
@@ -1130,8 +1218,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
             "overlay" to (PhoneRegistry.overlayGate != null),
             "notifications" to nm.areNotificationsEnabled(),
             "confirmationNotifications" to notificationGate.available(),
-            "background" to backgroundStatus(),
-            "a11yKeeper" to keeperStatus(),
+            "background" to backgroundStatus(bgSnapshot),
+            "a11yKeeper" to keeperStatus(bgSnapshot),
             "task" to tasks.snapshot().toMap(),
             "shell" to linkedMapOf(
                 "mode" to shellMode().key,
@@ -1163,8 +1251,9 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         return result
     }
 
-    private fun backgroundStatus(): Map<String, Any?> = try {
-        background.status() + mapOf(
+    private fun backgroundStatus(snapshot: BackgroundControl.StatusSnapshot? = null): Map<String, Any?> = try {
+        val map = snapshot?.map ?: background.status()
+        map + mapOf(
             "preview" to mapOf("v" to 1, "enabled" to preview.enabled),
             "parallelism" to background.parallelism().map(sessions.backgroundHeldSlots()),
         )
@@ -1173,11 +1262,16 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     }
 
     /** 自动恢复无障碍: whether it may work (the permission), the one-tap way to it, the command for the other. */
-    private fun keeperStatus(): Map<String, Any?> {
+    private fun keeperStatus(snapshot: BackgroundControl.StatusSnapshot? = null): Map<String, Any?> {
         val granted = A11yKeeper.granted(app)
+        val path = when {
+            granted -> SecureSettingsGrant.GRANTED
+            snapshot != null -> SecureSettingsGrant.path(false, snapshot.shizuku, snapshot.adb)
+            else -> runCatching { background.grantPath(false) }.getOrDefault(SecureSettingsGrant.SETUP)
+        }
         return linkedMapOf(
             "granted" to granted,
-            "path" to runCatching { background.grantPath(granted) }.getOrDefault(SecureSettingsGrant.SETUP),
+            "path" to path,
             "command" to SecureSettingsGrant.command(app.packageName),
         )
     }
@@ -1197,6 +1291,7 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
                 val ok = A11yKeeper.granted(app)
                 if (ok) ticker.execute(::keep)
                 emitStatus()
+                scheduleSyncTicker()
                 val failed = SecureSettingsGrant.failureReason(ok, attempt)
                 mapOf("ok" to ok, "reason" to failed?.let { AppStrings.get(app, it) })
             }
@@ -1214,25 +1309,47 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         runCatching { A11yKeeper.check(app) }
     }
 
-    /** Installed from a browser or file manager rather than a store (Android 13+ restricted settings apply). */
-    private fun sideloaded(): Boolean? = try {
-        val installer = if (Build.VERSION.SDK_INT >= 30) {
-            app.packageManager.getInstallSourceInfo(app.packageName).installingPackageName
-        } else {
-            @Suppress("DEPRECATION") app.packageManager.getInstallerPackageName(app.packageName)
+    private val sideloadedCached: Boolean? by lazy {
+        try {
+            val installer = if (Build.VERSION.SDK_INT >= 30) {
+                app.packageManager.getInstallSourceInfo(app.packageName).installingPackageName
+            } else {
+                @Suppress("DEPRECATION") app.packageManager.getInstallerPackageName(app.packageName)
+            }
+            installer == null || installer !in STORES
+        } catch (_: Exception) {
+            null
         }
-        installer == null || installer !in STORES
-    } catch (_: Exception) {
-        null
     }
+
+    /** Installed from a browser or file manager rather than a store (Android 13+ restricted settings apply). */
+    private fun sideloaded(): Boolean? = sideloadedCached
 
     fun addSink(sink: (Map<String, Any?>) -> Unit) {
         sinks += sink
-        ticker.execute { pushIfChanged(force = true) }
+        ticker.execute {
+            pushIfChanged(force = true)
+            syncTicker()
+        }
     }
 
     fun removeSink(sink: (Map<String, Any?>) -> Unit) {
         sinks -= sink
+        scheduleSyncTicker()
+    }
+
+    /** Explicit lease held while a phone settings screen is observing live status in foreground. */
+    fun setSettingsObserving(owner: Any, observing: Boolean) {
+        val changed = if (observing) settingsObservers.add(owner) else settingsObservers.remove(owner)
+        if (!changed) return
+        if (observing) emitStatus()
+        scheduleSyncTicker()
+    }
+
+    /** Called by MainActivity on resume/pause/stop to refresh status and stop idle foreground polling. */
+    fun onAppVisibilityChanged(resumed: Boolean) {
+        if (resumed) emitStatus()
+        scheduleSyncTicker()
     }
 
     /** Recomputes the status off the main thread and pushes it if it changed. */
@@ -1253,21 +1370,65 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         lastStatus = report
         main.post {
             if (sinks.isEmpty()) return@post
-            val outgoing = capacityStatusForDelivery(s, background.configuredParallelLimit())
+            val configuredLimit = existingBackground()?.configuredParallelLimit() ?: 1
+            val outgoing = capacityStatusForDelivery(s, configuredLimit)
             sinks.forEach { runCatching { it(outgoing) } }
             // Capture/lastStatus/revision stay on ticker; never splice a new limit into old facts.
             if (outgoing !== s) ticker.execute { pushIfChanged(force = true) }
         }
     }
 
-    /** Every 2 s: end idle tasks; 自动恢复无障碍; push status changes we can't observe (accessibility connecting). */
+    private fun needsPeriodicTick(): Boolean = phoneNeedsPeriodicTick(
+        hasActiveOwner = sessions.all().any { it.tasks.activeOwner() != null },
+        backgroundHeldSlots = sessions.backgroundHeldSlots(),
+        hasParkedDisplays = sessions.parkedDisplays().isNotEmpty(),
+        enabled = isEnabled(),
+        a11yConnected = PhoneA11yService.isConnected(),
+        a11yKeeperGranted = A11yKeeper.granted(app),
+        appVisible = AppVisibility.visible,
+        hasSinks = sinks.isNotEmpty(),
+        settingsObserving = settingsObservers.isNotEmpty(),
+    )
+
+    private fun scheduleSyncTicker() {
+        ticker.execute(::syncTicker)
+    }
+
+    private fun syncTicker() {
+        runCatching { sessions.all().forEach { it.tasks.expireIdle() } }
+        val want = runCatching { needsPeriodicTick() }.getOrDefault(false)
+        if (want && tickFuture == null) {
+            tickFuture = ticker.scheduleWithFixedDelay({ tick() }, 2, 2, TimeUnit.SECONDS)
+        } else if (!want && tickFuture != null) {
+            tickFuture?.cancel(false)
+            tickFuture = null
+        }
+    }
+
+    private fun scheduleStableKeepReset() {
+        stableKeepFuture?.cancel(false)
+        // One-shot check slightly after KeeperPlan.STABLE_MS (60 s) so backoff resets even when backgrounded.
+        stableKeepFuture = ticker.schedule({
+            stableKeepFuture = null
+            keep()
+        }, 61, TimeUnit.SECONDS)
+    }
+
+    /** Demand-driven 2 s tick while active tasks, parked displays, A11y recovery, or enabled foreground UI need it. */
     private fun tick() {
         try {
             sessions.all().forEach { it.tasks.expireIdle() }
             sessions.expireParkedDisplays { cleanup -> cleanupIo.execute(cleanup) }
-            A11yKeeper.check(app)
+            val lost = background.deadPeerOwners()
+            if (lost.isNotEmpty() && checkingDeadPeer.compareAndSet(false, true)) cleanupIo.execute {
+                try { lost.forEach(sessions::backgroundPeerDied) }
+                finally { checkingDeadPeer.set(false) }
+            }
+            if (isEnabled()) A11yKeeper.check(app)
             pushIfChanged(force = false)
         } catch (_: Exception) {
+        } finally {
+            syncTicker()
         }
     }
 
@@ -1281,7 +1442,21 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         sessions.stopAll(reason, source)
     }
 
-    override fun onAccessibilityChanged(connected: Boolean) = emitStatus()
+    override fun onAccessibilityChanged(connected: Boolean) {
+        if (isEnabled()) {
+            ticker.execute {
+                keep()
+                if (connected) {
+                    scheduleStableKeepReset()
+                } else {
+                    stableKeepFuture?.cancel(false)
+                    stableKeepFuture = null
+                }
+            }
+        }
+        emitStatus()
+        scheduleSyncTicker()
+    }
 
     // ── PhoneEnv ────────────────────────────────────────────────────────────────────
 
@@ -1324,10 +1499,8 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
     }
 
     override fun beforeHandoff(screen: PhoneScreen, owner: PhoneTasks.Owner): String? {
-        // The card offers Take over only for a handoff on the background screen, never over a main-screen one.
-        if (screen != PhoneScreen.BACKGROUND) { backgroundHandoffs.remove(owner.taskId); return null }
+        if (screen != PhoneScreen.BACKGROUND) return null
         check(background.hasTask(owner)) { "原后台屏当前不可用，请核对任务状态。" } // l10n:keep agent handoff result
-        backgroundHandoffs.add(owner.taskId)
         return "后台屏和应用已保留，停在刚才的页面。需要亲自操作时可点「在主屏接手」。操作完点「继续」，将先重新读取主屏。" // l10n:keep agent handoff result
     }
 
@@ -1442,6 +1615,28 @@ class PhoneControl private constructor(private val app: Context) : PhoneEnv, Con
         )
 
         @Volatile private var instance: PhoneControl? = null
+        private val prewarmExecutor by lazy {
+            Executors.newSingleThreadExecutor { r -> Thread(r, "dsh-phone-init").apply { isDaemon = true } }
+        }
+
+        /** Warms PhoneControl and restores any kept privileged channel off-main only when Phone Control is on. */
+        internal fun prewarmIfEnabled(context: Context, onReady: (PhoneControl) -> Unit) {
+            val app = context.applicationContext
+            val existing = instance
+            if (existing != null) {
+                if (existing.isEnabled()) {
+                    prewarmExecutor.execute { existing.restoreKeptChannelIfConfigured() }
+                    onReady(existing)
+                }
+                return
+            }
+            prewarmExecutor.execute {
+                if (!switchedOn(app)) return@execute
+                val ctrl = get(app)
+                ctrl.restoreKeptChannelIfConfigured()
+                onReady(ctrl)
+            }
+        }
 
         fun get(context: Context): PhoneControl =
             instance ?: synchronized(this) {
@@ -1471,6 +1666,24 @@ internal fun applyLocalOcrPolicyUpdate(map: Map<*, *>?, publish: (Boolean) -> Un
     if (!saved) return false
     if (enabled) publish(true)
     return true
+}
+
+internal fun phoneNeedsPeriodicTick(
+    hasActiveOwner: Boolean,
+    backgroundHeldSlots: Int,
+    hasParkedDisplays: Boolean,
+    enabled: Boolean,
+    a11yConnected: Boolean,
+    a11yKeeperGranted: Boolean,
+    appVisible: Boolean,
+    hasSinks: Boolean,
+    settingsObserving: Boolean,
+): Boolean {
+    if (hasActiveOwner) return true
+    if (backgroundHeldSlots > 0 || hasParkedDisplays) return true
+    if (enabled && !a11yConnected && a11yKeeperGranted) return true
+    if (enabled && appVisible && hasSinks && settingsObserving) return true
+    return false
 }
 
 /** Strip a stale capacity block; never splice a new limit into old effective/held facts. */
