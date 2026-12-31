@@ -448,8 +448,7 @@ class PetRunsController extends Notifier<List<PetRun>> {
       _hosts.clear();
     });
     ref.listen(localConnectionProvider, (_, next) => _attach(HostRef.local, next.value), fireImmediately: true);
-    ref.listen(activeConnectionProvider, (_, next) {
-      final conn = next.value;
+    ref.listen(passiveActiveConnectionProvider, (_, conn) {
       final host = conn == null || conn.isLocal ? null : ref.read(activeHostProvider);
       for (final other in [..._hosts.keys]) {
         if (!other.isLocal && other != host) _attach(other, null);
@@ -699,8 +698,7 @@ class PetHostPendingController extends Notifier<List<PetPending>> {
       _hosts.clear();
     });
     ref.listen(localConnectionProvider, (_, next) => _attach(HostRef.local, next.value, settle), fireImmediately: true);
-    ref.listen(activeConnectionProvider, (_, next) {
-      final conn = next.value;
+    ref.listen(passiveActiveConnectionProvider, (_, conn) {
       final host = conn == null || conn.isLocal ? null : ref.read(activeHostProvider);
       for (final other in [..._hosts.keys]) {
         if (!other.isLocal && other != host) _attach(other, null, settle);
@@ -764,6 +762,10 @@ final petPendingProvider = Provider<List<PetPending>>((ref) {
   final own = focus?.waitingKey;
   final out = <PetPending>[];
   final covered = <(HostRef, String)>{};
+  // Branch before looping: Dart 3.13 AOT LICM hoists `focus.host.kind` out of
+  // `for (...) if (focus != null && item.host == focus.host)` into the loop
+  // pre-header, causing a null dereference at 0x7 (SIGSEGV / 0xC0000005) on
+  // iOS and Windows Release startup when `focus == null`.
   if (focus != null && own != null) {
     final matched = hostPending
         .where((p) => p.host == focus.host && p.sessionId == focus.sessionId && p.key == own)
@@ -779,13 +781,16 @@ final petPendingProvider = Provider<List<PetPending>>((ref) {
       ),
     );
     covered.add((focus.host, focus.sessionId));
-  }
-  for (final item in hostPending) {
-    if (focus != null && own != null && item.host == focus.host && item.sessionId == focus.sessionId && item.key == own) {
-      continue;
+    for (final item in hostPending) {
+      if (item.host == focus.host && item.sessionId == focus.sessionId && item.key == own) continue;
+      out.add(item);
+      covered.add((item.host, item.sessionId));
     }
-    out.add(item);
-    covered.add((item.host, item.sessionId));
+  } else {
+    for (final item in hostPending) {
+      out.add(item);
+      covered.add((item.host, item.sessionId));
+    }
   }
   for (final MapEntry(:key, :value) in pending.entries) {
     if (covered.contains((host, key))) continue;
